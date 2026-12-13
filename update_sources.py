@@ -1,24 +1,30 @@
 import re
 import time
+import urllib3
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import defaultdict
 
-# ================= 1. 上游开源直播源列表（可随时增删） =================
+# 禁用 HTTPS 证书警告
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# ================= 1. 扩充后的上游直播源列表 =================
 SOURCE_URLS = [
-    # 央视/卫视/部分港澳台（含 IPv4 & IPv6）
-    "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u",
+    # 【内地 IPv6 高清主力】（GitHub 无法测速，脚本会自动免测保留）
+    "https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/ipv6.m3u",
     "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv6.m3u",
-    # 港澳台及海外补充源
+    # 【内地 IPv4 + 综合】
+    "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u",
+    "https://raw.githubusercontent.com/suxuang/myIPTV/main/ipv4.m3u",
+    # 【港澳台 & 海外影视主力源】
+    "https://raw.githubusercontent.com/Kimentanm/aptv/master/m3u/iptv.m3u",
+    "https://raw.githubusercontent.com/YueChan/Live/main/IPTV.m3u",
+    "https://raw.githubusercontent.com/YanG-1989/m3u/main/Gather.m3u",
     "https://epg.pw/test_channels_hong_kong.m3u",
     "https://epg.pw/test_channels_taiwan.m3u",
-    "https://epg.pw/test_channels_macau.m3u",
-    # 社区聚合源（常含纬来、东森、HBO等）
-    "https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/ipv6.m3u",
 ]
 
 # ================= 2. 频道白名单与分组规则 =================
-# 格式: "分组名": [(标准频道名, 匹配正则), ...]
 CHANNEL_RULES = {
     "央视": [
         ("CCTV-1 综合", r"cctv-?1(?!\d)"),
@@ -41,9 +47,9 @@ CHANNEL_RULES = {
         ("深圳卫视", r"深圳卫视"),
     ],
     "港澳台": [
-        ("凤凰卫视中文台", r"凤凰.*中文"),
-        ("凤凰卫视资讯台", r"凤凰.*资讯"),
-        ("凤凰卫视香港台", r"凤凰.*香港"),
+        ("凤凰卫视中文台", r"凤凰.*中文|鳳凰.*中文"),
+        ("凤凰卫视资讯台", r"凤凰.*资讯|鳳凰.*資訊"),
+        ("凤凰卫视香港台", r"凤凰.*香港|鳳凰.*香港"),
         ("翡翠台", r"翡翠台|tvb.*jade"),
         ("明珠台", r"明珠台|tvb.*pearl"),
         ("东森新闻", r"东森新闻|東森新聞"),
@@ -58,27 +64,38 @@ CHANNEL_RULES = {
     ],
     "影视与海外": [
         ("HBO 亚洲/台湾", r"\bhbo\b(?!.*hits|.*family|.*signature)"),
-        ("HBO Hits", r"hbo.*hits|hbo强档"),
-        ("HBO Family", r"hbo.*family|hbo温馨"),
+        ("HBO Hits", r"hbo.*hits|hbo强档|hbo強檔"),
+        ("HBO Family", r"hbo.*family|hbo温馨|hbo溫馨"),
         ("Cinemax", r"cinemax"),
-        ("Star Movies", r"star\s*movies|卫视西片"),
+        ("Star Movies", r"star\s*movies|卫视西片|衛視西片"),
     ],
 }
 
-# 每个频道最多保留几条最快的备用线路
-MAX_URLS_PER_CHANNEL = 5
-# 测速超时时间（秒）
-TIMEOUT = 4
-# 并发线程数
+MAX_URLS_PER_CHANNEL = 6   # 每个频道保留最多 6 条线路
+TIMEOUT = 6                # 放宽超时到 6 秒
 MAX_WORKERS = 30
-HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+SKIP_IPV6_TEST = True      # GitHub Actions 必须开启：IPv6 免测直接保留
+
+HEADERS = {
+    "User-Agent": "AptvPlayer/1.3.0 (iPhone; iOS 17.0; Scale/3.00)"
+}
+
+
+def is_ipv6(url):
+    return "://[" in url
+
+
+def is_valid_live_url(url):
+    """过滤掉明显不是直播流的假链接（如短视频 mp4）"""
+    bad_exts = (".mp4", ".jpg", ".png", ".jpeg", ".gif", ".html")
+    clean_url = url.split("?")[0].lower()
+    return not clean_url.endswith(bad_exts)
 
 
 def fetch_and_parse(url):
-    """拉取并解析 M3U 或 TXT 格式的直播源"""
     channels = []
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=10)
+        resp = requests.get(url, headers=HEADERS, timeout=12, verify=False)
         resp.encoding = "utf-8"
         lines = resp.text.splitlines()
     except Exception as e:
@@ -90,23 +107,23 @@ def fetch_and_parse(url):
         line = line.strip()
         if not line:
             continue
-        # 解析 M3U 格式
         if line.startswith("#EXTINF"):
             parts = line.split(",")
             current_name = parts[-1].strip() if len(parts) > 1 else ""
         elif line.startswith("http"):
-            if current_name:
+            if current_name and is_valid_live_url(line):
                 channels.append((current_name, line))
-                current_name = None
-        # 兼容 TXT 格式 (频道名,http://...)
+            current_name = None
         elif "," in line and "http" in line:
             name, stream_url = line.split(",", 1)
-            channels.append((name.strip(), stream_url.strip()))
+            stream_url = stream_url.strip()
+            if is_valid_live_url(stream_url):
+                channels.append((name.strip(), stream_url))
+    print(f"[拉取成功] {url} -> 解析到 {len(channels)} 条原始线路")
     return channels
 
 
 def match_channel(raw_name):
-    """按规则匹配并标准化频道名"""
     clean_name = raw_name.lower().replace(" ", "")
     for group, rules in CHANNEL_RULES.items():
         for std_name, pattern in rules:
@@ -116,14 +133,15 @@ def match_channel(raw_name):
 
 
 def test_stream(group, std_name, url):
-    """测试流媒体连通性与响应延迟"""
+    # 如果是 IPv6 且开启了免测，直接赋予 100ms 默认延迟放行
+    if SKIP_IPV6_TEST and is_ipv6(url):
+        return (group, std_name, url, 100)
+
     start = time.time()
     try:
-        # 使用 stream=True 只拉取头部和少量数据，不下载完整视频流
-        with requests.get(url, headers=HEADERS, timeout=TIMEOUT, stream=True) as r:
-            if r.status_code == 200:
-                # 尝试读取前 1024 字节确认有实际数据流
-                chunk = next(r.iter_content(chunk_size=1024), None)
+        with requests.get(url, headers=HEADERS, timeout=TIMEOUT, stream=True, verify=False) as r:
+            if r.status_code in (200, 206, 302):
+                chunk = next(r.iter_content(chunk_size=512), None)
                 if chunk:
                     latency = round((time.time() - start) * 1000)
                     return (group, std_name, url, latency)
@@ -142,7 +160,7 @@ def main():
             if group and std_name:
                 candidates.add((group, std_name, stream_url))
 
-    print(f"2. 筛选出符合白名单的候选线路共 {len(candidates)} 条，开始并发测速...")
+    print(f"\n2. 命中白名单的候选线路共 {len(candidates)} 条，开始并发测速...")
     valid_channels = defaultdict(list)
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
@@ -155,27 +173,27 @@ def main():
                 group, std_name, url, latency = res
                 valid_channels[(group, std_name)].append((latency, url))
 
-    print("3. 正在生成 my_tv.m3u 文件...")
-    # 写入 M3U 头部并挂载开源 EPG 电子节目单
+    print("\n3. 正在生成 my_tv.m3u 文件...")
     m3u_lines = ['#EXTM3U x-tvg-url="https://epg.51zmt.top:8001/e.xml"']
+    total_streams = 0
 
     for group, rules in CHANNEL_RULES.items():
         for std_name, _ in rules:
             urls = valid_channels.get((group, std_name), [])
             if not urls:
                 continue
-            # 按延迟从低到高排序，取前 N 条
             urls.sort(key=lambda x: x[0])
             for latency, url in urls[:MAX_URLS_PER_CHANNEL]:
                 m3u_lines.append(
                     f'#EXTINF:-1 tvg-name="{std_name}" group-title="{group}",{std_name}'
                 )
                 m3u_lines.append(url)
+                total_streams += 1
 
     with open("my_tv.m3u", "w", encoding="utf-8") as f:
         f.write("\n".join(m3u_lines) + "\n")
 
-    print(f"完成！共生成有效频道 {len(valid_channels)} 个。")
+    print(f"完成！共生成有效频道 {len(valid_channels)} 个，总计 {total_streams} 条线路。")
 
 
 if __name__ == "__main__":
